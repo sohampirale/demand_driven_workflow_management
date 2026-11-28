@@ -1,19 +1,10 @@
 import { Handle, Position, NodeProps } from 'reactflow';
-import { useMemo } from 'react';
-
-const DEFAULT_PHONE = '918208363244';
-const DEFAULT_INSTANCE = 'soham-pirale';
 
 export default function WhatsAppNode({ data, selected }: NodeProps) {
-  const phone = useMemo(() => {
-    if (typeof data?.phone === 'string' && data.phone.trim()) return data.phone.trim();
-    return DEFAULT_PHONE;
-  }, [data?.phone]);
+  // Show exactly what will be sent to: no hidden default number.
+  const phone = typeof data?.phone === 'string' ? data.phone : '';
 
-  const message = useMemo(() => {
-    if (typeof data?.message === 'string' && data.message.trim()) return data.message.trim();
-    return 'Hello from DemandFlow WhatsApp!';
-  }, [data?.message]);
+  const message = typeof data?.message === 'string' ? data.message : '';
 
   return (
     <div
@@ -49,7 +40,7 @@ export default function WhatsAppNode({ data, selected }: NodeProps) {
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-            {DEFAULT_INSTANCE}
+            Evolution API
           </p>
         </div>
       </div>
@@ -66,7 +57,7 @@ export default function WhatsAppNode({ data, selected }: NodeProps) {
               if (data.onChange) data.onChange({ ...data, phone: value });
             }}
             className="w-full mt-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white/80 dark:bg-slate-900/60 px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-400"
-            placeholder={DEFAULT_PHONE}
+            placeholder="Country code + number, e.g. 919876543210"
           />
         </div>
 
@@ -82,7 +73,7 @@ export default function WhatsAppNode({ data, selected }: NodeProps) {
             }}
             rows={3}
             className="w-full mt-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white/80 dark:bg-slate-900/60 px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-400"
-            placeholder="Write WhatsApp message..."
+            placeholder="Leave empty to send the text from the node above"
           />
         </div>
       </div>

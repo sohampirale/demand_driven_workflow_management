@@ -23,6 +23,15 @@ export default function AINode({ data, selected }: NodeProps) {
     return ['send_whatsapp', 'send_email', 'get_current_time'];
   }, [data?.tools]);
 
+  // Mirrors the server rule: the AI may only WhatsApp numbers written in the system prompt.
+  const allowedNumbers = useMemo(() => {
+    const matches = systemPrompt.match(/\+?\d[\d\s-]{8,18}\d/g) || [];
+    const digits = matches
+      .map((m: string) => m.replace(/\D/g, ''))
+      .filter((d: string) => d.length >= 11 && d.length <= 15);
+    return Array.from(new Set(digits));
+  }, [systemPrompt]);
+
   const toggleTool = (toolName: string) => {
     const updated = tools.includes(toolName)
       ? tools.filter((t) => t !== toolName)
@@ -118,6 +127,13 @@ export default function AINode({ data, selected }: NodeProps) {
               />
               <span>WhatsApp (Evolution API)</span>
             </label>
+            {tools.includes('send_whatsapp') && (
+              <p className="pl-5 text-[10px] text-slate-500 dark:text-slate-400">
+                {allowedNumbers.length
+                  ? `Can message only: ${allowedNumbers.join(', ')}`
+                  : 'Add number(s) with country code to the system prompt to allow WhatsApp.'}
+              </p>
+            )}
             <label className="flex items-center gap-2 cursor-pointer text-[11px]">
               <input
                 type="checkbox"

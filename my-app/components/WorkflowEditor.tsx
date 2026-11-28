@@ -156,8 +156,8 @@ function FlowEditor({ workflowId, workflowName }: { workflowId: string; workflow
           : {}),
         ...(type === 'whatsapp'
           ? {
-              phone: '918208363244',
-              message: 'Hello from DemandFlow WhatsApp!',
+              phone: '',
+              message: '',
             }
           : {}),
         onChange: (nextData: Record<string, unknown>) => {
@@ -463,8 +463,8 @@ function FlowEditor({ workflowId, workflowName }: { workflowId: string; workflow
               return {
                 ...node,
                 data: {
-                  phone: '918208363244',
-                  message: 'Hello from DemandFlow WhatsApp!',
+                  phone: '',
+                  message: '',
                   ...node.data,
                 },
               };

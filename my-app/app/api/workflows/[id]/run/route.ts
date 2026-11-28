@@ -26,6 +26,7 @@ export async function POST(
     const run = await runWorkflow({
       workflowId: id,
       userId: user._id,
+      userEmail: user.email,
       trigger: {
         type: triggerType,
         source: triggerSource,

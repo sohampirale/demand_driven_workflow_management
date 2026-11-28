@@ -7,6 +7,7 @@ import { Resend } from 'resend';
 export interface RunWorkflowInput {
   workflowId: string;
   userId: string;
+  userEmail: string;
   trigger: {
     type: string;
     source: string;
@@ -33,9 +34,18 @@ interface CanvasEdge {
 const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
 const RESEND_FROM_EMAIL = process.env.RESEND_FROM_EMAIL || '';
 
-const EVOLUTION_API_URL = process.env.EVOLUTION_API_URL || 'http://140.245.228.27:8080';
-const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY || 'apikey-ropmitra-prod-12345';
-const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || 'soham-pirale';
+// No fallbacks on purpose: if WhatsApp isn't configured, sending fails instead of
+// silently using some other server, key or instance.
+const EVOLUTION_API_URL = (process.env.EVOLUTION_API_URL || '').trim();
+const EVOLUTION_API_KEY = (process.env.EVOLUTION_API_KEY || '').trim();
+const EVOLUTION_INSTANCE = (process.env.EVOLUTION_INSTANCE || '').trim();
+// Comma separated emails of accounts allowed to send WhatsApp. Empty = nobody.
+const WHATSAPP_ALLOWED_EMAILS = (process.env.WHATSAPP_ALLOWED_EMAILS || '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+// Hard cap on WhatsApp messages a single workflow run can send.
+const MAX_WHATSAPP_PER_RUN = 3;
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
 const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
@@ -100,28 +110,83 @@ function normalizeString(value: unknown) {
   return String(value).trim();
 }
 
-async function sendWhatsAppDirect(phone: string, message: string) {
-  const digitsOnly = phone.replace(/\D/g, '');
+interface WhatsAppGuard {
+  allowed: boolean;
+  sentTo: Set<string>;
+}
+
+// Accepts only a full international number (country code + number, 11-15 digits).
+// Spaces, dashes, brackets and a leading + are ignored. Nothing is guessed or added.
+function parseRecipient(raw: string) {
+  const trimmed = raw.trim();
+  if (!/^\+?[\d\s().-]+$/.test(trimmed)) {
+    throw new Error(`Invalid WhatsApp number "${raw}": use digits only, e.g. 918208363244`);
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 11 || digits.length > 15) {
+    throw new Error(
+      `Invalid WhatsApp number "${raw}": include the country code, e.g. 918208363244`
+    );
+  }
+  return digits;
+}
+
+// Single choke point for every WhatsApp message the app sends.
+async function sendWhatsAppDirect(guard: WhatsAppGuard, phone: string, message: string) {
+  if (!guard.allowed) {
+    throw new Error('WhatsApp sending is not enabled for this account');
+  }
+  if (!EVOLUTION_API_URL || !EVOLUTION_API_KEY || !EVOLUTION_INSTANCE) {
+    throw new Error('WhatsApp is not configured on the server');
+  }
+  const number = parseRecipient(phone);
+  const text = message.trim();
+  if (!text) {
+    throw new Error('WhatsApp message is empty');
+  }
+  if (text.length > 2000) {
+    throw new Error('WhatsApp message is too long (max 2000 characters)');
+  }
+  if (guard.sentTo.has(number)) {
+    throw new Error(`Already sent a WhatsApp to ${number} in this run; not sending again`);
+  }
+  if (guard.sentTo.size >= MAX_WHATSAPP_PER_RUN) {
+    throw new Error(`WhatsApp limit reached (${MAX_WHATSAPP_PER_RUN} messages per run)`);
+  }
+  // Reserve before the request so a slow/failed call can never be retried in the same run.
+  guard.sentTo.add(number);
+
   const baseUrl = EVOLUTION_API_URL.replace(/\/+$/, '');
-  const endpoint = `${baseUrl}/message/sendText/${EVOLUTION_INSTANCE}`;
+  const endpoint = `${baseUrl}/message/sendText/${encodeURIComponent(EVOLUTION_INSTANCE)}`;
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       apikey: EVOLUTION_API_KEY,
     },
-    body: JSON.stringify({
-      number: digitsOnly,
-      text: message,
-    }),
+    body: JSON.stringify({ number, text }),
+    signal: AbortSignal.timeout(20000),
   });
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Evolution API error (${response.status}): ${errorBody || response.statusText}`);
+    throw new Error(
+      `Evolution API error (${response.status}): ${(errorBody || response.statusText).slice(0, 300)}`
+    );
   }
 
   return await response.json();
+}
+
+// Numbers typed in the AI node's system prompt are the only ones the AI may message.
+function extractAllowedNumbers(text: string) {
+  const matches = text.match(/\+?\d[\d\s-]{8,18}\d/g) || [];
+  const numbers = new Set<string>();
+  for (const match of matches) {
+    const digits = match.replace(/\D/g, '');
+    if (digits.length >= 11 && digits.length <= 15) numbers.add(digits);
+  }
+  return Array.from(numbers);
 }
 
 async function sendEmailDirect(to: string, subject: string, body: string) {
@@ -152,7 +217,8 @@ const AVAILABLE_TOOLS = [
         properties: {
           phone: {
             type: 'string',
-            description: 'Recipient phone number with country code, e.g. 918208363244',
+            description:
+              'Recipient phone number with country code. Must be one of the numbers listed in your instructions; any other number is rejected.',
           },
           message: {
             type: 'string',
@@ -201,7 +267,7 @@ const AVAILABLE_TOOLS = [
   },
 ];
 
-async function executeAINode(node: CanvasNode, incomingMessage?: string) {
+async function executeAINode(node: CanvasNode, guard: WhatsAppGuard, incomingMessage?: string) {
   if (!GROQ_API_KEY) {
     throw new Error('Missing GROQ_API_KEY in environment variables');
   }
@@ -283,10 +349,25 @@ async function executeAINode(node: CanvasNode, incomingMessage?: string) {
       let toolResult: Record<string, unknown>;
       try {
         if (toolName === 'send_whatsapp') {
-          const phone = normalizeString(args.phone) || '918208363244';
-          const msg = normalizeString(args.message) || 'Hello from AI Agent';
-          const sent = await sendWhatsAppDirect(phone, msg);
-          toolResult = { success: true, phone, message: msg, result: sent };
+          const requested = normalizeString(args.phone);
+          const msg = normalizeString(args.message);
+          const allowedNumbers = extractAllowedNumbers(systemPrompt);
+          const requestedDigits = requested.replace(/\D/g, '');
+          if (!allowedNumbers.length) {
+            throw new Error(
+              'No WhatsApp numbers in the system prompt. Add the allowed number(s) there first.'
+            );
+          }
+          if (!requestedDigits || !allowedNumbers.includes(requestedDigits)) {
+            throw new Error(
+              `Blocked: ${requested || '(no number)'} is not listed in the system prompt`
+            );
+          }
+          if (!msg) {
+            throw new Error('Blocked: empty WhatsApp message');
+          }
+          const sent = await sendWhatsAppDirect(guard, requestedDigits, msg);
+          toolResult = { success: true, phone: requestedDigits, message: msg, result: sent };
         } else if (toolName === 'send_email') {
           const to = normalizeString(args.to) || 'sohampirale20504@gmail.com';
           const subject = normalizeString(args.subject) || 'DemandFlow notification';
@@ -347,24 +428,25 @@ async function executeAINode(node: CanvasNode, incomingMessage?: string) {
   };
 }
 
-async function executeWhatsAppNode(node: CanvasNode, incomingMessage?: string) {
+async function executeWhatsAppNode(
+  node: CanvasNode,
+  guard: WhatsAppGuard,
+  incomingMessage?: string
+) {
   const data = node.data || {};
-  const rawPhone = normalizeString(data.phone || data.to) || '918208363244';
-  const digitsOnly = rawPhone.replace(/\D/g, '');
-
-  let message = normalizeString(data.message || data.text || data.body);
-  if ((!message || message === 'Hello from DemandFlow WhatsApp!') && incomingMessage) {
-    message = incomingMessage;
+  const rawPhone = normalizeString(data.phone);
+  if (!rawPhone) {
+    throw new Error('WhatsApp node has no recipient number');
   }
+
+  // Send exactly the typed message; if it's empty, forward the text from the node above.
+  const message = normalizeString(data.message) || normalizeString(incomingMessage);
   if (!message) {
-    message = 'Hello from DemandFlow WhatsApp!';
+    throw new Error('WhatsApp node has no message and nothing came from the node above');
   }
 
-  if (!digitsOnly) {
-    throw new Error('WhatsApp node requires a valid recipient phone number');
-  }
-
-  const result = await sendWhatsAppDirect(digitsOnly, message);
+  const digitsOnly = parseRecipient(rawPhone);
+  const result = await sendWhatsAppDirect(guard, digitsOnly, message);
 
   return {
     provider: 'evolution-api',
@@ -405,7 +487,14 @@ async function executeGmailNode(node: CanvasNode, incomingMessage?: string) {
   };
 }
 
-export async function runWorkflow({ workflowId, userId, trigger, inputs, overrideCanvas }: RunWorkflowInput) {
+export async function runWorkflow({
+  workflowId,
+  userId,
+  userEmail,
+  trigger,
+  inputs,
+  overrideCanvas,
+}: RunWorkflowInput) {
   await connectDB();
 
   if (!Types.ObjectId.isValid(workflowId)) {
@@ -428,7 +517,25 @@ export async function runWorkflow({ workflowId, userId, trigger, inputs, overrid
     throw new Error('Workflow has no nodes');
   }
 
-  const orderedNodes = buildExecutionOrder(nodes, edges).filter(isActionNode);
+  let orderedNodes = buildExecutionOrder(nodes, edges).filter(isActionNode);
+
+  // A chat message only runs what is connected below a Chat Trigger, so a stray
+  // unconnected WhatsApp node doesn't fire on every chat message.
+  const chatTriggerIds = nodes.filter((n) => n.type === 'chatTrigger').map((n) => n.id);
+  if (trigger.type === 'chat' && chatTriggerIds.length) {
+    const reachable = new Set<string>(chatTriggerIds);
+    const queue = [...chatTriggerIds];
+    while (queue.length) {
+      const current = queue.shift() as string;
+      for (const edge of edges) {
+        if (edge.source === current && !reachable.has(edge.target)) {
+          reachable.add(edge.target);
+          queue.push(edge.target);
+        }
+      }
+    }
+    orderedNodes = orderedNodes.filter((n) => reachable.has(n.id));
+  }
 
   if (!orderedNodes.length) {
     throw new Error('Workflow has no executable actions');
@@ -453,6 +560,10 @@ export async function runWorkflow({ workflowId, userId, trigger, inputs, overrid
   });
 
   const outputs: Record<string, unknown> = {};
+  const whatsAppGuard: WhatsAppGuard = {
+    allowed: WHATSAPP_ALLOWED_EMAILS.includes(normalizeString(userEmail).toLowerCase()),
+    sentTo: new Set<string>(),
+  };
 
   for (const node of orderedNodes) {
     const stepIndex = run.steps.findIndex((step: { id?: string }) => step.id === node.id);
@@ -491,9 +602,9 @@ export async function runWorkflow({ workflowId, userId, trigger, inputs, overrid
       if (node.type === 'gmail') {
         output = await executeGmailNode(node, incomingMessage);
       } else if (node.type === 'whatsapp') {
-        output = await executeWhatsAppNode(node, incomingMessage);
+        output = await executeWhatsAppNode(node, whatsAppGuard, incomingMessage);
       } else if (node.type === 'ai') {
-        output = await executeAINode(node, incomingMessage);
+        output = await executeAINode(node, whatsAppGuard, incomingMessage);
       } else {
         output = { skipped: true, incomingMessage };
       }
